@@ -19,7 +19,7 @@ const RADIUS_METRES = 50;
 const MAX_GPS_ACCURACY = 50;
 
 const QR_VALIDITY = 5 * 60 * 1000;
-const PAIRING_VALIDITY = 2 * 60 * 1000;
+const PAIRING_VALIDITY = 5 * 60 * 1000;
 
 // Calculate distance between two GPS coordinates
 function calculateDistance(lat1, lon1, lat2, lon2) {
