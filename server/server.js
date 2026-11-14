@@ -11,11 +11,15 @@ app.use(cors());
 app.use(express.json());
 
 const sessions = new Map();
+const teacherPairings = new Map();
 
 const DEMO_MODE = false;
+
 const RADIUS_METRES = 50;
 const MAX_GPS_ACCURACY = 50;
+
 const QR_VALIDITY = 5 * 60 * 1000;
+const PAIRING_VALIDITY = 2 * 60 * 1000;
 
 // Calculate distance between two GPS coordinates
 function calculateDistance(lat1, lon1, lat2, lon2) {
@@ -32,67 +36,322 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
         Math.cos(toRadians(lat2)) *
         Math.sin(dLon / 2) ** 2;
 
+    const safeA = Math.min(1, Math.max(0, a));
+
     return 2 * R * Math.atan2(
-        Math.sqrt(a),
-        Math.sqrt(1 - a)
+        Math.sqrt(safeA),
+        Math.sqrt(1 - safeA)
     );
 }
 
-// Teacher starts a new attendance session
-app.post("/api/attendance/start", async (req, res) => {
+// Validate GPS coordinates
+function validCoordinates(lat, lon) {
+    return (
+        Number.isFinite(lat) &&
+        Number.isFinite(lon) &&
+        Math.abs(lat) <= 90 &&
+        Math.abs(lon) <= 180
+    );
+}
+
+// Generate the final student attendance QR
+async function generateAttendanceSession(
+    teacherLat,
+    teacherLon,
+    teacherAccuracy
+) {
+    const token = randomUUID();
+    const managementKey = randomUUID();
+    const expiresAt = Date.now() + QR_VALIDITY;
+
+    const frontendUrl = (
+        process.env.FRONTEND_URL ||
+        "http://localhost:5173"
+    ).replace(/\/+$/, "");
+
+    const studentUrl =
+        `${frontendUrl}/student?token=${token}`;
+
+    const qrCode = await QRCode.toDataURL(studentUrl);
+
+    const session = {
+        managementKey,
+        teacherLat,
+        teacherLon,
+        teacherAccuracy,
+        expiresAt,
+        attendance: new Set(),
+        records: []
+    };
+
+    sessions.set(token, session);
+
+    return {
+        token,
+        managementKey,
+        qrCode,
+        expiresAt,
+        teacherAccuracy
+    };
+}
+
+// =====================================================
+// 1. LAPTOP CREATES A TEMPORARY TEACHER PAIRING QR
+// =====================================================
+
+app.post("/api/teacher-pairing/start", async (req, res) => {
     try {
-        const {
-            teacherLat,
-            teacherLon,
-            teacherAccuracy
-        } = req.body;
+        const pairId = randomUUID();
+        const pairSecret = randomUUID();
+        const phoneSecret = randomUUID();
 
-        // Validate teacher GPS coordinates and accuracy
-        if (
-            !Number.isFinite(teacherLat) ||
-            !Number.isFinite(teacherLon) ||
-            Math.abs(teacherLat) > 90 ||
-            Math.abs(teacherLon) > 180 ||
-            !Number.isFinite(teacherAccuracy) ||
-            teacherAccuracy < 0 ||
-            teacherAccuracy > MAX_GPS_ACCURACY
-        ) {
-            return res.status(400).json({
-                message: "Valid teacher location and GPS accuracy are required."
-            });
-        }
-
-        const token = randomUUID();
-        const managementKey = randomUUID();
-        const expiresAt = Date.now() + QR_VALIDITY;
-
-        sessions.set(token, {
-            managementKey,
-            teacherLat,
-            teacherLon,
-            teacherAccuracy,
-            expiresAt,
-            attendance: new Set(),
-            records: []
-        });
+        const expiresAt = Date.now() + PAIRING_VALIDITY;
 
         const frontendUrl = (
             process.env.FRONTEND_URL ||
             "http://localhost:5173"
         ).replace(/\/+$/, "");
 
-        const studentUrl =
-            `${frontendUrl}/student?token=${token}`;
+        const teacherVerifyUrl =
+            `${frontendUrl}/teacher-verify` +
+            `?pair=${encodeURIComponent(pairId)}` +
+            `&key=${encodeURIComponent(phoneSecret)}`;
 
-        const qrCode = await QRCode.toDataURL(studentUrl);
+        const pairingQrCode = await QRCode.toDataURL(
+            teacherVerifyUrl
+        );
+
+        teacherPairings.set(pairId, {
+            pairSecret,
+            phoneSecret,
+            expiresAt,
+            status: "pending",
+            attendanceSession: null
+        });
 
         return res.json({
-            message: "Attendance session started.",
-            token,
-            managementKey,
-            qrCode,
-            expiresAt,
+            success: true,
+            message: "Teacher pairing QR created.",
+            pairId,
+            pairSecret,
+            pairingQrCode,
+            expiresAt
+        });
+
+    } catch (error) {
+        console.error("Pairing creation error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not create teacher pairing QR."
+        });
+    }
+});
+
+// =====================================================
+// 2. TEACHER PHONE SUBMITS ITS GPS LOCATION
+// =====================================================
+
+app.post("/api/teacher-pairing/submit", async (req, res) => {
+    const {
+        pairId,
+        phoneSecret,
+        teacherLat,
+        teacherLon,
+        teacherAccuracy
+    } = req.body || {};
+
+    if (
+        typeof pairId !== "string" ||
+        typeof phoneSecret !== "string" ||
+        !validCoordinates(teacherLat, teacherLon)
+    ) {
+        return res.status(400).json({
+            success: false,
+            message: "Valid pairing information and GPS coordinates are required."
+        });
+    }
+
+    const pairing = teacherPairings.get(pairId);
+
+    if (!pairing) {
+        return res.status(404).json({
+            success: false,
+            message: "Teacher pairing not found."
+        });
+    }
+
+    // Verify the temporary phone key
+    if (pairing.phoneSecret !== phoneSecret) {
+        return res.status(403).json({
+            success: false,
+            message: "Teacher verification access denied."
+        });
+    }
+
+    // Check pairing expiry
+    if (Date.now() > pairing.expiresAt) {
+        teacherPairings.delete(pairId);
+
+        return res.status(410).json({
+            success: false,
+            message: "Teacher pairing QR expired. Please try again."
+        });
+    }
+
+    // Prevent repeated submissions
+    if (pairing.status !== "pending") {
+        return res.status(409).json({
+            success: false,
+            message: "Teacher pairing has already been submitted."
+        });
+    }
+
+    // Enforce teacher GPS accuracy
+    if (
+        !Number.isFinite(teacherAccuracy) ||
+        teacherAccuracy < 0 ||
+        teacherAccuracy > MAX_GPS_ACCURACY
+    ) {
+        return res.status(422).json({
+            success: false,
+            message: "Teacher GPS accuracy must be 50 metres or better.",
             teacherAccuracy
+        });
+    }
+
+    // Mark as processing to prevent simultaneous submissions
+    pairing.status = "processing";
+
+    try {
+        const attendanceSession = await generateAttendanceSession(
+            teacherLat,
+            teacherLon,
+            teacherAccuracy
+        );
+
+        pairing.status = "completed";
+
+        // Pairing remains available until the attendance QR expires
+        pairing.expiresAt = attendanceSession.expiresAt;
+
+        pairing.attendanceSession = attendanceSession;
+
+        return res.json({
+            success: true,
+            message: "Teacher location verified. Attendance QR generated."
+        });
+
+    } catch (error) {
+        pairing.status = "pending";
+
+        console.error("Teacher GPS submission error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not generate attendance QR."
+        });
+    }
+});
+
+// =====================================================
+// 3. LAPTOP CHECKS THE PHONE PAIRING STATUS
+// =====================================================
+
+app.get("/api/teacher-pairing/status/:pairId", (req, res) => {
+    const { pairId } = req.params;
+
+    const pairSecret = req.headers["x-pair-secret"];
+
+    const pairing = teacherPairings.get(pairId);
+
+    if (!pairing) {
+        return res.status(404).json({
+            success: false,
+            message: "Teacher pairing not found."
+        });
+    }
+
+    // Verify laptop access
+    if (
+        !pairSecret ||
+        pairSecret !== pairing.pairSecret
+    ) {
+        return res.status(403).json({
+            success: false,
+            message: "Pairing access denied."
+        });
+    }
+
+    if (Date.now() > pairing.expiresAt) {
+        teacherPairings.delete(pairId);
+
+        return res.status(410).json({
+            success: false,
+            message: "Teacher pairing expired."
+        });
+    }
+
+    if (pairing.status === "pending") {
+        return res.json({
+            success: true,
+            status: "pending"
+        });
+    }
+
+    if (pairing.status === "processing") {
+        return res.json({
+            success: true,
+            status: "processing"
+        });
+    }
+
+    return res.json({
+        success: true,
+        status: "completed",
+        attendanceSession: pairing.attendanceSession
+    });
+});
+
+// =====================================================
+// 4. EXISTING DIRECT ATTENDANCE SESSION ENDPOINT
+// Kept for backward compatibility
+// =====================================================
+
+app.post("/api/attendance/start", async (req, res) => {
+    try {
+        const {
+            teacherLat,
+            teacherLon,
+            teacherAccuracy
+        } = req.body || {};
+
+        if (!validCoordinates(teacherLat, teacherLon)) {
+            return res.status(400).json({
+                message: "Valid teacher GPS coordinates are required."
+            });
+        }
+
+        if (
+            !Number.isFinite(teacherAccuracy) ||
+            teacherAccuracy < 0 ||
+            teacherAccuracy > MAX_GPS_ACCURACY
+        ) {
+            return res.status(422).json({
+                message: "Teacher GPS accuracy must be 50 metres or better."
+            });
+        }
+
+        const attendanceSession = await generateAttendanceSession(
+            teacherLat,
+            teacherLon,
+            teacherAccuracy
+        );
+
+        return res.json({
+            success: true,
+            message: "Attendance session started.",
+            ...attendanceSession
         });
 
     } catch (error) {
@@ -104,7 +363,10 @@ app.post("/api/attendance/start", async (req, res) => {
     }
 });
 
-// Student marks attendance
+// =====================================================
+// 5. STUDENT MARKS ATTENDANCE
+// =====================================================
+
 app.post("/api/attendance/verify", (req, res) => {
     const {
         token,
@@ -112,21 +374,17 @@ app.post("/api/attendance/verify", (req, res) => {
         studentLon,
         studentId,
         studentAccuracy
-    } = req.body;
+    } = req.body || {};
 
-    // Validate student information and GPS coordinates
     if (
         !token ||
         typeof studentId !== "string" ||
         !studentId.trim() ||
-        !Number.isFinite(studentLat) ||
-        !Number.isFinite(studentLon) ||
-        Math.abs(studentLat) > 90 ||
-        Math.abs(studentLon) > 180
+        !validCoordinates(studentLat, studentLon)
     ) {
         return res.status(400).json({
             success: false,
-            message: "Valid token, student ID and location are required."
+            message: "Valid token, student ID and GPS location are required."
         });
     }
 
@@ -151,7 +409,7 @@ app.post("/api/attendance/verify", (req, res) => {
 
     const cleanStudentId = studentId.trim();
 
-    // Calculate distance between teacher and student
+    // Calculate distance from teacher
     const distance = calculateDistance(
         session.teacherLat,
         session.teacherLon,
@@ -179,7 +437,7 @@ app.post("/api/attendance/verify", (req, res) => {
             });
         }
 
-        // Check whether student is within 50 metres
+        // Enforce 50-metre attendance radius
         if (distance > RADIUS_METRES) {
             return res.status(403).json({
                 success: false,
@@ -221,7 +479,7 @@ app.post("/api/attendance/verify", (req, res) => {
     return res.json({
         success: true,
         message: DEMO_MODE
-            ? "Attendance marked successfully! (DEMO MODE - Location not verified)"
+            ? "Attendance marked successfully! (DEMO MODE)"
             : "Attendance marked successfully!",
         distance: record.distance,
         markedAt,
@@ -231,9 +489,13 @@ app.post("/api/attendance/verify", (req, res) => {
     });
 });
 
-// Teacher retrieves attendance for a particular QR session
+// =====================================================
+// 6. TEACHER RETRIEVES ATTENDANCE RECORDS
+// =====================================================
+
 app.get("/api/attendance/list/:token", (req, res) => {
     const { token } = req.params;
+
     const managementKey = req.headers["x-teacher-key"];
 
     const session = sessions.get(token);
@@ -244,7 +506,7 @@ app.get("/api/attendance/list/:token", (req, res) => {
         });
     }
 
-    // Verify teacher access
+    // Verify teacher management key
     if (
         !managementKey ||
         managementKey !== session.managementKey
@@ -263,12 +525,18 @@ app.get("/api/attendance/list/:token", (req, res) => {
     });
 });
 
-// Backend health check
+// =====================================================
+// 7. BACKEND HEALTH CHECK
+// =====================================================
+
 app.get("/", (req, res) => {
     res.send("CampusPass Backend is Running!");
 });
 
-// Start server
+// =====================================================
+// 8. START SERVER
+// =====================================================
+
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
