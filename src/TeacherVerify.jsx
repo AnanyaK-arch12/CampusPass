@@ -1,7 +1,9 @@
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const API_URL = "https://campuspass-oitp.onrender.com";
+const MAX_GPS_ACCURACY = 50;
+const GPS_WAIT_TIME = 45000;
 
 function TeacherVerify() {
     const params = new URLSearchParams(window.location.search);
@@ -16,97 +18,178 @@ function TeacherVerify() {
     const [accuracy, setAccuracy] = useState(null);
     const [completed, setCompleted] = useState(false);
 
+    const watchIdRef = useRef(null);
+    const timerRef = useRef(null);
+    const activeRef = useRef(false);
+    const submittedRef = useRef(false);
+
+    function stopTracking() {
+        if (watchIdRef.current !== null) {
+            navigator.geolocation.clearWatch(watchIdRef.current);
+            watchIdRef.current = null;
+        }
+
+        if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = null;
+        }
+    }
+
+    useEffect(() => {
+        return () => {
+            activeRef.current = false;
+            stopTracking();
+        };
+    }, []);
+
     const verifyLocation = () => {
         if (!pairId || !phoneSecret) {
-            setStatus("Invalid pairing QR. Please scan a new QR code.");
+            setStatus("Invalid pairing QR. Please scan a new QR.");
             return;
         }
 
         if (!navigator.geolocation) {
-            setStatus("Location services are not supported by this browser.");
+            setStatus("Geolocation is not supported by this browser.");
             return;
         }
 
+        stopTracking();
+
+        activeRef.current = true;
+        submittedRef.current = false;
+
+        let bestAccuracy = Infinity;
+
         setLoading(true);
-        setStatus("Getting your phone's GPS location...");
+        setCompleted(false);
         setAccuracy(null);
+        setStatus("Searching for a sufficiently accurate GPS reading...");
 
-        navigator.geolocation.getCurrentPosition(
-            async (position) => {
-                try {
-                    const teacherLat = position.coords.latitude;
-                    const teacherLon = position.coords.longitude;
-                    const teacherAccuracy = position.coords.accuracy;
+        // Stop searching after 45 seconds
+        timerRef.current = window.setTimeout(() => {
+            if (!activeRef.current || submittedRef.current) return;
 
-                    setAccuracy(teacherAccuracy);
+            activeRef.current = false;
+            stopTracking();
+            setLoading(false);
 
-                    if (teacherAccuracy > 50) {
-                        setStatus(
-                            `GPS accuracy is too low (±${Math.round(teacherAccuracy)} m). Please move outdoors and try again.`
-                        );
-                        setLoading(false);
-                        return;
-                    }
-
-                    setStatus("Verifying teacher location...");
-
-                    const response = await fetch(
-                        `${API_URL}/api/teacher-pairing/submit`,
-                        {
-                            method: "POST",
-                            headers: {
-                                "Content-Type": "application/json"
-                            },
-                            body: JSON.stringify({
-                                pairId,
-                                phoneSecret,
-                                teacherLat,
-                                teacherLon,
-                                teacherAccuracy
-                            })
-                        }
-                    );
-
-                    const data = await response.json();
-
-                    if (!response.ok) {
-                        throw new Error(
-                            data.message || "Teacher verification failed."
-                        );
-                    }
-
-                    setCompleted(true);
-                    setStatus(
-                        "Teacher location verified successfully! Return to your laptop."
-                    );
-
-                } catch (error) {
-                    setStatus(
-                        error.message || "Could not connect to CampusPass."
-                    );
-                } finally {
-                    setLoading(false);
-                }
-            },
-            (error) => {
-                if (error.code === 1) {
-                    setStatus("Please allow location access on your phone.");
-                } else if (error.code === 2) {
-                    setStatus("Phone location is currently unavailable.");
-                } else if (error.code === 3) {
-                    setStatus("GPS request timed out. Please try again.");
-                } else {
-                    setStatus("Could not obtain your phone's GPS location.");
-                }
-
-                setLoading(false);
-            },
-            {
-                enableHighAccuracy: true,
-                timeout: 30000,
-                maximumAge: 0
+            if (bestAccuracy !== Infinity) {
+                setStatus(
+                    `Best GPS accuracy was ±${Math.round(bestAccuracy)} metres. ` +
+                    "It is still above 50 metres. Move outdoors and try again."
+                );
+            } else {
+                setStatus(
+                    "Could not obtain a GPS reading. Check location permissions and try again."
+                );
             }
-        );
+        }, GPS_WAIT_TIME);
+
+        const handlePosition = async (position) => {
+            if (!activeRef.current || submittedRef.current) return;
+
+            const teacherLat = position.coords.latitude;
+            const teacherLon = position.coords.longitude;
+            const teacherAccuracy = position.coords.accuracy;
+
+            if (!Number.isFinite(teacherAccuracy)) return;
+
+            if (teacherAccuracy < bestAccuracy) {
+                bestAccuracy = teacherAccuracy;
+            }
+
+            setAccuracy(teacherAccuracy);
+
+            if (teacherAccuracy > MAX_GPS_ACCURACY) {
+                setStatus(
+                    `Current GPS accuracy: ±${Math.round(teacherAccuracy)} m. ` +
+                    `Best so far: ±${Math.round(bestAccuracy)} m. ` +
+                    "Waiting for a better reading..."
+                );
+                return;
+            }
+
+            // An acceptable reading has been obtained
+            submittedRef.current = true;
+            activeRef.current = false;
+
+            stopTracking();
+
+            setStatus("Acceptable GPS reading found. Verifying location...");
+
+            try {
+                const response = await fetch(
+                    `${API_URL}/api/teacher-pairing/submit`,
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+                        body: JSON.stringify({
+                            pairId,
+                            phoneSecret,
+                            teacherLat,
+                            teacherLon,
+                            teacherAccuracy
+                        })
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(
+                        data.message || "Teacher verification failed."
+                    );
+                }
+
+                setCompleted(true);
+
+                setStatus(
+                    "Teacher location verified successfully! Return to your laptop."
+                );
+
+            } catch (error) {
+                setStatus(
+                    error.message || "Could not connect to CampusPass."
+                );
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        const handleError = (error) => {
+            if (!activeRef.current) return;
+
+            activeRef.current = false;
+            stopTracking();
+            setLoading(false);
+
+            if (error.code === 1) {
+                setStatus("Please allow location access on your phone.");
+            } else if (error.code === 2) {
+                setStatus("Phone location is unavailable. Check location services.");
+            } else {
+                setStatus("GPS request timed out. Please try again.");
+            }
+        };
+
+        try {
+            watchIdRef.current = navigator.geolocation.watchPosition(
+                handlePosition,
+                handleError,
+                {
+                    enableHighAccuracy: true,
+                    timeout: 20000,
+                    maximumAge: 0
+                }
+            );
+        } catch {
+            activeRef.current = false;
+            stopTracking();
+            setLoading(false);
+            setStatus("Could not start GPS tracking.");
+        }
     };
 
     return (
@@ -117,14 +200,20 @@ function TeacherVerify() {
                 <h2>Teacher Location Verification</h2>
 
                 <p style={styles.description}>
-                    Verify your location using your phone to generate
-                    the attendance QR code on your laptop.
+                    Your phone will continuously check GPS accuracy
+                    before verifying the teacher's location.
                 </p>
 
                 {accuracy !== null && (
-                    <p style={styles.accuracy}>
-                        GPS accuracy: ±{Math.round(accuracy)} metres
-                    </p>
+                    <div style={styles.accuracyBox}>
+                        <p>Current GPS accuracy</p>
+                        <strong>
+                            ±{Math.round(accuracy)} metres
+                        </strong>
+                        <p>
+                            Required: 50 metres or better
+                        </p>
+                    </div>
                 )}
 
                 <p
@@ -146,7 +235,7 @@ function TeacherVerify() {
                         }}
                     >
                         {loading
-                            ? "Verifying..."
+                            ? "Checking GPS..."
                             : "Verify My Location"}
                     </button>
                 )}
@@ -154,16 +243,17 @@ function TeacherVerify() {
                 {completed && (
                     <div style={styles.success}>
                         Teacher GPS verified!
+
                         <p>
-                            Return to your laptop. Your attendance QR
-                            will appear there automatically.
+                            Return to your laptop. The attendance QR
+                            will appear automatically.
                         </p>
                     </div>
                 )}
 
                 <p style={styles.note}>
-                    CampusPass requires GPS accuracy of 50 metres
-                    or better.
+                    Maximum permitted GPS accuracy: 50 metres.
+                    No inaccurate readings are accepted.
                 </p>
             </section>
         </main>
@@ -197,9 +287,12 @@ const styles = {
         color: "#555",
         lineHeight: 1.6
     },
-    accuracy: {
-        fontWeight: "bold",
-        color: "#2563eb"
+    accuracyBox: {
+        padding: "16px",
+        marginTop: "20px",
+        borderRadius: "8px",
+        background: "#eff6ff",
+        color: "#1d4ed8"
     },
     status: {
         padding: "12px",
